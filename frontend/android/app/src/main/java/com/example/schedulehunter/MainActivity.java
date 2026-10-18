@@ -25,6 +25,7 @@ public class MainActivity extends BridgeActivity {
     public void onStart() {
         super.onStart();
         SystemNotificationPlugin.setAppForeground(true);
+        ScheduleNotificationListenerService.requestReconnect(this);
     }
 
     @Override

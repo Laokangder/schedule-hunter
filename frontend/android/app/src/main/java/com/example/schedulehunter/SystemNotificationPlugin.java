@@ -2,6 +2,7 @@ package com.example.schedulehunter;
 
 import android.content.Context;
 import android.content.Intent;
+import android.net.Uri;
 import android.provider.Settings;
 
 import androidx.core.app.NotificationManagerCompat;
@@ -17,8 +18,15 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+
 @CapacitorPlugin(name = "SystemNotificationListener")
 public class SystemNotificationPlugin extends Plugin {
+    private static final int MAX_SHARED_TEXT_LENGTH = 100_000;
     private static volatile SystemNotificationPlugin activeInstance;
     private static volatile boolean appForeground;
 
@@ -142,9 +150,9 @@ public class SystemNotificationPlugin extends Plugin {
     }
 
     static void handleShareIntent(Context context, Intent intent) {
-        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction()) || !"text/plain".equals(intent.getType())) return;
-        CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
-        String sourceText = shared == null ? "" : shared.toString().trim();
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
+
+        String sourceText = readSharedText(context, intent);
         if (sourceText.isEmpty() || NotificationCaptureStore.containsSensitiveContent(sourceText)) return;
 
         long capturedAt = System.currentTimeMillis();
@@ -152,8 +160,8 @@ public class SystemNotificationPlugin extends Plugin {
         try {
             String signature = NotificationCaptureStore.sha256("intent|" + sourceText);
             event.put("event_id", NotificationCaptureStore.sha256(signature + "|" + capturedAt));
-            event.put("package_name", "android.intent.action.SEND");
-            event.put("app_name", "分享内容");
+            event.put("package_name", NotificationCaptureStore.SHARE_SOURCE_PACKAGE);
+            event.put("app_name", "备忘录分享");
             event.put("input_type", "intent");
             event.put("posted_at", capturedAt);
             event.put("captured_at", capturedAt);
@@ -163,8 +171,46 @@ public class SystemNotificationPlugin extends Plugin {
         } catch (JSONException ignored) {
             return;
         }
+
         NotificationCaptureStore.enqueue(context, event);
         dispatchCaptured(event);
         intent.removeExtra(Intent.EXTRA_TEXT);
+        intent.removeExtra(Intent.EXTRA_STREAM);
+        intent.setAction(null);
     }
+
+    private static String readSharedText(Context context, Intent intent) {
+        CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        if (shared != null && !shared.toString().trim().isEmpty()) {
+            return limitSharedText(shared.toString());
+        }
+
+        Uri streamUri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+        if (streamUri == null || context == null) return "";
+
+        StringBuilder result = new StringBuilder();
+        try (InputStream stream = context.getContentResolver().openInputStream(streamUri);
+             BufferedReader reader = stream == null ? null : new BufferedReader(
+                 new InputStreamReader(stream, StandardCharsets.UTF_8)
+             )) {
+            if (reader == null) return "";
+            char[] buffer = new char[4096];
+            int count;
+            while ((count = reader.read(buffer)) >= 0 && result.length() < MAX_SHARED_TEXT_LENGTH) {
+                int remaining = MAX_SHARED_TEXT_LENGTH - result.length();
+                result.append(buffer, 0, Math.min(count, remaining));
+            }
+        } catch (IOException | SecurityException ignored) {
+            return "";
+        }
+        return limitSharedText(result.toString());
+    }
+
+    private static String limitSharedText(String value) {
+        String normalized = value == null ? "" : value.replace("\uFEFF", "").trim();
+        return normalized.length() <= MAX_SHARED_TEXT_LENGTH
+            ? normalized
+            : normalized.substring(0, MAX_SHARED_TEXT_LENGTH).trim();
+    }
+
 }

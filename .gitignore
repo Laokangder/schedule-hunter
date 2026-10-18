@@ -75,6 +75,20 @@ www/
 *.userosscache
 *.sln.docstates
 
+# Local review and video-generation intermediates
+_review_schedule_hunter_*/
+ScheduleHunter_Demo_Under5min.mp4
+voiceover_work/audio/
+voiceover_work/audio_emotional/
+voiceover_work/segments/
+voiceover_work/check_*/
+voiceover_work/*contact*.jpg
+voiceover_work/detail_*.jpg
+voiceover_work/*.wav
+voiceover_work/*segment*.mp4
+voiceover_work/test_*.mp4
+voiceover_work/test_onecore.ps1
+
 .vs/
 *.rsuser
 *.suo

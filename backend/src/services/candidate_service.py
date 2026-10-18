@@ -1,5 +1,3 @@
-import hashlib
-import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
@@ -17,14 +15,6 @@ class CandidateService:
         self.change_hunter = ChangeHunterService()
 
     @staticmethod
-    def _normalize(value: Optional[str]) -> str:
-        return re.sub(r"\s+", "", (value or "").strip().lower())
-
-    @classmethod
-    def _dedup_key(cls, source_text: str) -> str:
-        return hashlib.sha256(cls._normalize(source_text).encode("utf-8")).hexdigest()
-
-    @staticmethod
     def _parse_time(value: Optional[str]):
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
@@ -33,21 +23,6 @@ class CandidateService:
             return parsed
         except (TypeError, ValueError):
             return None
-
-    @classmethod
-    def _similar(cls, first: Dict, second: Dict) -> bool:
-        first_parsed = first.get("parsed") or {}
-        second_parsed = second.get("parsed") or {}
-        title = cls._normalize(first_parsed.get("title"))
-        if not title or title != cls._normalize(second_parsed.get("title")):
-            return False
-        first_start = cls._parse_time(first_parsed.get("start_time"))
-        second_start = cls._parse_time(second_parsed.get("start_time"))
-        if not first_start or not second_start or abs((first_start - second_start).total_seconds()) > 600:
-            return False
-        first_location = cls._normalize(first_parsed.get("location"))
-        second_location = cls._normalize(second_parsed.get("location"))
-        return not first_location or not second_location or first_location == second_location
 
     @staticmethod
     def _source_summary(request: CandidateCreateRequest, now: str) -> Dict:
@@ -58,12 +33,13 @@ class CandidateService:
             "received_at": now,
         }
 
-    def create_or_merge(self, request: CandidateCreateRequest) -> Dict:
+    def create(self, request: CandidateCreateRequest) -> Dict:
         existing_request = self.repo.get_by_request_id(request.request_id)
         if existing_request:
-            return {"candidate": existing_request, "idempotent": True, "merged": False}
+            return {"candidate": existing_request, "idempotent": True}
 
         now = datetime.now(timezone.utc).isoformat()
+        candidate_id = f"cand_{uuid.uuid4().hex[:10]}"
         analysis = self.change_hunter.analyze(
             request.source_text,
             request.parsed,
@@ -73,9 +49,11 @@ class CandidateService:
             request.match_confidence,
         )
         incoming = {
-            "candidate_id": f"cand_{uuid.uuid4().hex[:10]}",
+            "candidate_id": candidate_id,
             "request_id": request.request_id,
-            "dedup_key": self._dedup_key(request.source_text),
+            # The database column is retained for backwards-compatible migrations, but
+            # it is deliberately unique per candidate. Content is never used to merge.
+            "dedup_key": candidate_id,
             "intent_type": analysis["intent_type"],
             "target_task_id": analysis["target_task_id"],
             "source_type": request.source_type,
@@ -92,23 +70,7 @@ class CandidateService:
             "created_at": now,
             "updated_at": now,
         }
-
-        exact = self.repo.get_by_dedup_key(incoming["dedup_key"])
-        if exact:
-            merged = self.repo.merge(
-                exact["candidate_id"], incoming, request.confidence > float(exact.get("confidence") or 0)
-            )
-            return {"candidate": merged, "idempotent": False, "merged": True}
-
-        for candidate in self.repo.get_mergeable(incoming["intent_type"]):
-            if self._similar(candidate, incoming):
-                merged = self.repo.merge(
-                    candidate["candidate_id"], incoming,
-                    request.confidence > float(candidate.get("confidence") or 0),
-                )
-                return {"candidate": merged, "idempotent": False, "merged": True}
-
-        return {"candidate": self.repo.create(incoming), "idempotent": False, "merged": False}
+        return {"candidate": self.repo.create(incoming), "idempotent": False}
 
     def list(self, status: Optional[str] = None, due: bool = False, now: Optional[str] = None) -> List[Dict]:
         if due:

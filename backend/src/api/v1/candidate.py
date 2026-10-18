@@ -31,7 +31,7 @@ def _error_response(exc: Exception, trace_id: str) -> BaseResponse:
 async def create_candidate(request: Request, body: CandidateCreateRequest):
     trace_id = request.state.trace_id
     try:
-        result = candidate_service.create_or_merge(body)
+        result = candidate_service.create(body)
         return BaseResponse(code=0, message="candidate ready", data=result, trace_id=trace_id)
     except Exception as exc:
         log_with_trace(logger, "ERROR", f"候选创建失败：{type(exc).__name__}", trace_id)

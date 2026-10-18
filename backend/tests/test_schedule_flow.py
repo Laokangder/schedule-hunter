@@ -238,6 +238,33 @@ class ScheduleFlowTest(unittest.TestCase):
         self.assertEqual(meal_start.hour, 20)
         self.assertEqual(meal_start.date(), (datetime.now(TZ) + timedelta(days=1)).date())
 
+    def test_fallback_does_not_parse_qq_ids_as_hours(self):
+        service = ParseService()
+
+        ordinary_message = service.fallback_parse(
+            "计算方法 2026 秋李老师\n刘思邑 2025303430: 2",
+            "req-qq-student-id",
+        )
+        self.assertIn("time", ordinary_message["ambiguities"])
+        self.assertTrue(ordinary_message["needs_confirmation"])
+
+        invalid_hour = service.fallback_parse("明天30点开会", "req-invalid-hour")
+        self.assertIn("time", invalid_hour["ambiguities"])
+        self.assertTrue(invalid_hour["needs_confirmation"])
+
+        dinner = service.fallback_parse("晚上九点吃饭", "req-evening-dinner")
+        dinner_start = datetime.fromisoformat(dinner["start_time"])
+        self.assertEqual(dinner_start.hour, 21)
+        self.assertNotIn("time", dinner["ambiguities"])
+
+        before_meeting_parse = datetime.now(TZ)
+        group_meeting = service.fallback_parse("九点在教室召开团会", "req-group-meeting")
+        meeting_start = datetime.fromisoformat(group_meeting["start_time"])
+        self.assertEqual(meeting_start.hour, 9)
+        self.assertGreater(meeting_start, before_meeting_parse)
+        self.assertEqual(group_meeting["title"], "团会")
+        self.assertEqual(group_meeting["location"], "教室")
+
     def test_get_and_partial_update_task_resets_reminders(self):
         now = datetime.now(TZ) + timedelta(days=5)
         created = self.client.post(
@@ -318,7 +345,7 @@ class ScheduleFlowTest(unittest.TestCase):
         }).json()
         self.assertEqual(patched["data"]["status"], "ignored")
 
-    def test_similar_candidate_merge_and_terminal_state_not_reopened(self):
+    def test_repeated_candidate_content_stays_independent(self):
         start = datetime.now(TZ) + timedelta(days=8)
         low = candidate_payload("cand-similar-1", "项目会通知第一版", {
             "title": "项目会",
@@ -335,13 +362,15 @@ class ScheduleFlowTest(unittest.TestCase):
             "participants": [],
         }, confidence=0.95)
         first = self.client.post("/api/v1/candidates", json=low).json()["data"]["candidate"]
-        merged = self.client.post("/api/v1/candidates", json=high).json()["data"]["candidate"]
-        self.assertEqual(first["candidate_id"], merged["candidate_id"])
-        self.assertEqual(merged["seen_count"], 2)
-        self.assertEqual(merged["parsed"]["location"], "B202")
+        second = self.client.post("/api/v1/candidates", json=high).json()["data"]["candidate"]
+        self.assertNotEqual(first["candidate_id"], second["candidate_id"])
+        self.assertEqual(first["seen_count"], 1)
+        self.assertEqual(second["seen_count"], 1)
+        self.assertEqual(second["parsed"]["location"], "B202")
 
         retry = self.client.post("/api/v1/candidates", json=high).json()["data"]["candidate"]
-        self.assertEqual(retry["seen_count"], 2)
+        self.assertEqual(retry["candidate_id"], second["candidate_id"])
+        self.assertEqual(retry["seen_count"], 1)
         ignored = self.client.patch(f"/api/v1/candidates/{first['candidate_id']}", json={
             "request_id": "cand-similar-ignore",
             "status": "ignored",
@@ -349,8 +378,8 @@ class ScheduleFlowTest(unittest.TestCase):
         duplicate = dict(high)
         duplicate["request_id"] = "cand-similar-after-ignore"
         after = self.client.post("/api/v1/candidates", json=duplicate).json()["data"]["candidate"]
-        self.assertEqual(after["candidate_id"], ignored["candidate_id"])
-        self.assertEqual(after["status"], "ignored")
+        self.assertNotEqual(after["candidate_id"], ignored["candidate_id"])
+        self.assertEqual(after["status"], "pending")
 
     def test_candidate_snooze_durations_and_due_query_once(self):
         start = datetime.now(TZ) + timedelta(days=9)
@@ -455,8 +484,8 @@ class ScheduleFlowTest(unittest.TestCase):
             }
         ))
         terminal = self.client.post("/api/v1/candidates", json=duplicate).json()["data"]["candidate"]
-        self.assertEqual(terminal["candidate_id"], create_result["candidate_id"])
-        self.assertEqual(terminal["status"], "confirmed")
+        self.assertNotEqual(terminal["candidate_id"], create_result["candidate_id"])
+        self.assertEqual(terminal["status"], "pending")
 
     def test_change_hunter_intents_create_candidates_without_direct_mutation(self):
         start = datetime.now(TZ) + timedelta(days=11)
@@ -482,6 +511,58 @@ class ScheduleFlowTest(unittest.TestCase):
             self.assertEqual(response["target_task_id"], task_id)
             task = self.client.get(f"/api/v1/tasks/{task_id}").json()["data"]
             self.assertEqual(task["status"], "scheduled")
+
+    def test_change_hunter_matches_original_anchor_and_rejects_ambiguous_target(self):
+        tomorrow = (datetime.now(TZ) + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
+        day_after = tomorrow + timedelta(days=1)
+        first_id = self.client.post("/api/v1/tasks", json=task_payload(
+            "班会", tomorrow, tomorrow + timedelta(hours=1), "req-change-anchor-first"
+        )).json()["data"]["task_id"]
+        self.client.post("/api/v1/tasks", json=task_payload(
+            "班会", day_after, day_after + timedelta(hours=1), "req-change-anchor-second"
+        ))
+
+        changed_start = tomorrow.replace(hour=15)
+        anchored = self.client.post("/api/v1/candidates", json=candidate_payload(
+            "cand-change-anchor", "明天上午九点的班会改到下午三点", {
+                "title": "班会",
+                "start_time": changed_start.isoformat(),
+                "end_time": (changed_start + timedelta(hours=1)).isoformat(),
+                "location": "教室",
+                "participants": [],
+            }, confidence=0.9,
+        )).json()["data"]["candidate"]
+        self.assertEqual(anchored["intent_type"], "update")
+        self.assertEqual(anchored["target_task_id"], first_id)
+        self.assertEqual(anchored["changes"]["start_time"], changed_start.isoformat())
+
+        ambiguous = self.client.post("/api/v1/candidates", json=candidate_payload(
+            "cand-change-ambiguous", "班会推迟一小时", {
+                "title": "班会",
+                "start_time": changed_start.isoformat(),
+                "end_time": (changed_start + timedelta(hours=1)).isoformat(),
+                "participants": [],
+            }, confidence=0.9,
+        )).json()["data"]["candidate"]
+        self.assertEqual(ambiguous["intent_type"], "update")
+        self.assertIsNone(ambiguous["target_task_id"])
+        self.assertEqual(ambiguous["changes"], {})
+
+    def test_change_hunter_does_not_fallback_to_unrelated_only_task(self):
+        start = datetime.now(TZ) + timedelta(days=3)
+        self.client.post("/api/v1/tasks", json=task_payload(
+            "吃饭", start, start + timedelta(hours=1), "req-change-unrelated"
+        ))
+        candidate = self.client.post("/api/v1/candidates", json=candidate_payload(
+            "cand-change-unrelated", "会议推迟到四点", {
+                "title": "会议",
+                "start_time": start.replace(hour=16).isoformat(),
+                "end_time": start.replace(hour=17).isoformat(),
+                "participants": [],
+            }, confidence=0.9,
+        )).json()["data"]["candidate"]
+        self.assertEqual(candidate["intent_type"], "update")
+        self.assertIsNone(candidate["target_task_id"])
 
     def test_free_slots_with_buffer_and_cross_date_boundary(self):
         day = (datetime.now(TZ) + timedelta(days=20)).replace(hour=0, minute=0, second=0, microsecond=0)

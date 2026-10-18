@@ -1,12 +1,16 @@
 package com.example.schedulehunter;
 
 import android.app.Notification;
+import android.content.ComponentName;
+import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
+import android.util.Log;
 
 import org.json.JSONObject;
 
@@ -14,12 +18,55 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 
 public class ScheduleNotificationListenerService extends NotificationListenerService {
+    private static final String TAG = "ScheduleNotification";
+
+    static void requestReconnect(Context context) {
+        if (context == null || !NotificationCaptureStore.isEnabled(context)) return;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        try {
+            requestRebind(new ComponentName(context, ScheduleNotificationListenerService.class));
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Unable to request notification-listener rebind", error);
+        }
+    }
+
+    @Override
+    public void onListenerConnected() {
+        super.onListenerConnected();
+        Log.i(TAG, "Notification listener connected");
+
+        // Some Android vendors keep the permission enabled while silently dropping the
+        // listener process. Replaying only fresh active notifications after reconnection
+        // prevents messages posted during that gap from being lost. The capture store's
+        // signature window still protects against duplicate delivery.
+        try {
+            StatusBarNotification[] activeNotifications = getActiveNotifications();
+            if (activeNotifications == null) return;
+            for (StatusBarNotification notification : activeNotifications) {
+                onNotificationPosted(notification);
+            }
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Unable to replay active notifications after reconnect", error);
+        }
+    }
+
+    @Override
+    public void onListenerDisconnected() {
+        super.onListenerDisconnected();
+        Log.w(TAG, "Notification listener disconnected; requesting rebind");
+        requestReconnect(getApplicationContext());
+    }
+
     @Override
     public void onNotificationPosted(StatusBarNotification statusBarNotification) {
         if (statusBarNotification == null || !NotificationCaptureStore.isEnabled(this)) return;
         if (getPackageName().equals(statusBarNotification.getPackageName())) return;
 
         String packageName = statusBarNotification.getPackageName();
+        long capturedAt = System.currentTimeMillis();
+        if (!NotificationCaptureStore.isSupportedSource(packageName)
+            || !NotificationCaptureStore.isFreshNotification(statusBarNotification.getPostTime(), capturedAt)) return;
+
         String appName = resolveAppName(packageName);
         NotificationCaptureStore.recordSource(this, packageName, appName);
         if (!NotificationCaptureStore.isSourceAllowed(this, packageName)) return;
@@ -31,15 +78,17 @@ public class ScheduleNotificationListenerService extends NotificationListenerSer
         String title = readText(extras, Notification.EXTRA_TITLE);
         String text = readText(extras, Notification.EXTRA_TEXT);
         String bigText = readText(extras, Notification.EXTRA_BIG_TEXT);
-        String subText = readText(extras, Notification.EXTRA_SUB_TEXT);
-        String sourceText = joinUnique(title, text, bigText, subText);
+        // EXTRA_SUB_TEXT frequently contains the chat app's display timestamp. Passing it to
+        // the parser makes every ordinary message look like a schedule, so only message text
+        // fields are included here.
+        String sourceText = joinUnique(title, text, bigText);
         if (sourceText.isEmpty()
             || NotificationCaptureStore.containsSensitiveContent(sourceText)
             || !NotificationCaptureStore.containsScheduleHint(sourceText)) return;
 
-        long capturedAt = System.currentTimeMillis();
         String signature = NotificationCaptureStore.sha256(
-            packageName + "|" + statusBarNotification.getKey() + "|" + sourceText
+            packageName + "|" + statusBarNotification.getKey() + "|"
+                + statusBarNotification.getPostTime() + "|" + sourceText
         );
         if (!NotificationCaptureStore.shouldCapture(this, signature, capturedAt)) return;
 

@@ -11,7 +11,6 @@
             <div class="flex flex-wrap items-center gap-2">
               <span class="candidate-kind" :class="kindClass(candidate.intent_type)">{{ kindLabel(candidate.intent_type) }}</span>
               <span v-if="candidate.is_conflict" class="candidate-kind bg-red-500/10 text-red-400">有冲突</span>
-              <span v-if="candidate.seen_count > 1" class="text-xs text-neutral-500">合并 {{ candidate.seen_count }} 条</span>
             </div>
             <h3 class="mt-3 text-lg font-semibold text-white">{{ candidate.parsed?.title || '未命名日程' }}</h3>
             <p class="mt-2 text-sm text-neutral-400">{{ formatDateTime(candidate.parsed?.start_time) }}</p>
@@ -45,13 +44,14 @@
         </div>
 
         <p class="mt-4 line-clamp-2 text-xs leading-5 text-neutral-600">{{ candidate.source_text }}</p>
+        <p v-if="needsTarget(candidate)" class="mt-3 text-xs leading-5 text-amber-400">没有可靠匹配到原日程，请忽略此候选后从日历中手动修改。</p>
         <div class="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-neutral-600">
           <span>{{ candidate.source_app_name || '未知来源' }}</span>
           <span v-if="candidate.confidence">置信度 {{ Math.round(candidate.confidence * 100) }}%</span>
         </div>
 
         <div class="mt-5 flex flex-wrap gap-2">
-          <button type="button" class="small-primary" @click="confirmCandidate(candidate)">{{ confirmingId === candidate.candidate_id ? '处理中…' : '确认' }}</button>
+          <button type="button" class="small-primary disabled:cursor-not-allowed disabled:opacity-40" :disabled="needsTarget(candidate)" @click="confirmCandidate(candidate)">{{ confirmingId === candidate.candidate_id ? '处理中…' : '确认' }}</button>
           <button type="button" class="small-quiet" @click="beginEdit(candidate)">修改</button>
           <button v-if="candidate.is_conflict" type="button" class="small-quiet" @click="findSlots(candidate)">找空档</button>
           <button type="button" class="small-quiet" @click="store.snooze_local_candidate(candidate.candidate_id, 10)">10分钟后</button>
@@ -132,6 +132,10 @@ function changeEntries(candidate) {
     if (value && typeof value === 'object') return { field, ...value }
     return { field, to: value }
   })
+}
+
+function needsTarget(candidate) {
+  return ['update', 'cancel'].includes(candidate?.intent_type) && !candidate?.target_task_id
 }
 
 function kindLabel(value) {

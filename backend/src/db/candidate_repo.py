@@ -46,34 +46,6 @@ class CandidateRepository:
         finally:
             conn.close()
 
-    def get_by_dedup_key(self, dedup_key: str) -> Optional[Dict]:
-        conn = self.db.get_connection()
-        try:
-            row = conn.execute(
-                """SELECT candidates.* FROM candidates
-                   LEFT JOIN candidate_dedup_keys
-                     ON candidate_dedup_keys.candidate_id = candidates.candidate_id
-                   WHERE candidates.dedup_key = ? OR candidate_dedup_keys.dedup_key = ?
-                   ORDER BY candidates.updated_at DESC LIMIT 1""",
-                (dedup_key, dedup_key),
-            ).fetchone()
-            return self.deserialize(row)
-        finally:
-            conn.close()
-
-    def get_mergeable(self, intent_type: str) -> List[Dict]:
-        conn = self.db.get_connection()
-        try:
-            rows = conn.execute(
-                """SELECT * FROM candidates
-                   WHERE status IN ('pending', 'snoozed') AND intent_type = ?
-                   ORDER BY updated_at DESC""",
-                (intent_type,),
-            ).fetchall()
-            return [self.deserialize(row) for row in rows]
-        finally:
-            conn.close()
-
     def create(self, data: Dict) -> Dict:
         conn = self.db.get_connection()
         try:
@@ -101,61 +73,8 @@ class CandidateRepository:
                 "INSERT OR IGNORE INTO candidate_requests (request_id, candidate_id, created_at) VALUES (?, ?, ?)",
                 (data["request_id"], data["candidate_id"], data["created_at"]),
             )
-            conn.execute(
-                "INSERT OR IGNORE INTO candidate_dedup_keys (dedup_key, candidate_id, created_at) VALUES (?, ?, ?)",
-                (data["dedup_key"], data["candidate_id"], data["created_at"]),
-            )
             conn.commit()
             row = conn.execute("SELECT * FROM candidates WHERE candidate_id = ?", (data["candidate_id"],)).fetchone()
-            return self.deserialize(row)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-    def merge(self, candidate_id: str, incoming: Dict, replace_main: bool) -> Dict:
-        conn = self.db.get_connection()
-        try:
-            current = self.deserialize(
-                conn.execute("SELECT * FROM candidates WHERE candidate_id = ?", (candidate_id,)).fetchone()
-            )
-            sources = current["sources"]
-            source = incoming["sources"][0]
-            if source not in sources:
-                sources.append(source)
-            updates = {
-                "seen_count": current["seen_count"] + 1,
-                "sources": json.dumps(sources, ensure_ascii=False),
-                "updated_at": incoming["updated_at"],
-            }
-            if replace_main:
-                updates.update({
-                    "parsed": json.dumps(incoming.get("parsed", {}), ensure_ascii=False),
-                    "changes": json.dumps(incoming.get("changes", {}), ensure_ascii=False),
-                    "confidence": incoming.get("confidence", 0),
-                    "match_confidence": incoming.get("match_confidence", 0),
-                    "target_task_id": incoming.get("target_task_id"),
-                    "source_type": incoming.get("source_type"),
-                    "source_package": incoming.get("source_package"),
-                    "source_app_name": incoming.get("source_app_name"),
-                    "source_text": incoming.get("source_text"),
-                })
-            assignments = ", ".join(f"{key} = ?" for key in updates)
-            conn.execute(
-                f"UPDATE candidates SET {assignments} WHERE candidate_id = ?",
-                list(updates.values()) + [candidate_id],
-            )
-            conn.execute(
-                "INSERT OR IGNORE INTO candidate_requests (request_id, candidate_id, created_at) VALUES (?, ?, ?)",
-                (incoming["request_id"], candidate_id, incoming["updated_at"]),
-            )
-            conn.execute(
-                "INSERT OR IGNORE INTO candidate_dedup_keys (dedup_key, candidate_id, created_at) VALUES (?, ?, ?)",
-                (incoming["dedup_key"], candidate_id, incoming["updated_at"]),
-            )
-            conn.commit()
-            row = conn.execute("SELECT * FROM candidates WHERE candidate_id = ?", (candidate_id,)).fetchone()
             return self.deserialize(row)
         except Exception:
             conn.rollback()

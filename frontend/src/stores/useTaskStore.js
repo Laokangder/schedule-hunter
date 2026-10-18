@@ -18,25 +18,10 @@ function readLocalCandidates() {
   }
 }
 
-function normalizeCandidateText(value) {
-  return String(value || '').trim().toLowerCase().replace(/[\s，。！？、,.!?;；:：]/g, '')
-}
-
-function hasSameCandidateIdentity(left, right) {
+function hasSameCandidateEvent(left, right) {
   if (!left || !right) return false
   if (left.request_id && right.request_id && left.request_id === right.request_id) return true
-  if (left.source_fingerprint && left.source_fingerprint === right.source_fingerprint) return true
-  if (normalizeCandidateText(left.parsed?.title) !== normalizeCandidateText(right.parsed?.title)) return false
-  const leftTime = new Date(left.parsed?.start_time).getTime()
-  const rightTime = new Date(right.parsed?.start_time).getTime()
-  if (!Number.isFinite(leftTime) || !Number.isFinite(rightTime) || Math.abs(leftTime - rightTime) > 10 * 60_000) return false
-  const leftLocation = normalizeCandidateText(left.parsed?.location)
-  const rightLocation = normalizeCandidateText(right.parsed?.location)
-  return !leftLocation || !rightLocation || leftLocation === rightLocation
-}
-
-function isSimilarCandidate(left, right) {
-  return ['pending', 'snoozed'].includes(left?.status) && hasSameCandidateIdentity(left, right)
+  return !!left.source_fingerprint && left.source_fingerprint === right.source_fingerprint
 }
 
 function candidateTimestamp(value) {
@@ -171,7 +156,7 @@ export const useTaskStore = defineStore('task', {
       localStorage.setItem(CANDIDATE_STORAGE_KEY, JSON.stringify(this.candidates.slice(0, 200)))
     },
 
-    _merge_server_candidate(serverCandidate, localCandidateId = null) {
+    _upsert_server_candidate(serverCandidate, localCandidateId = null) {
       const normalized = normalizeServerCandidate(serverCandidate)
       if (!normalized) return null
       const index = this.candidates.findIndex(item =>
@@ -179,14 +164,14 @@ export const useTaskStore = defineStore('task', {
         item.candidate_id === localCandidateId ||
         (item.request_id && item.request_id === normalized.request_id)
       )
-      const merged = index >= 0 ? { ...this.candidates[index], ...normalized } : normalized
-      if (index >= 0) this.candidates.splice(index, 1, merged)
-      else this.candidates.unshift(merged)
+      const synchronized = index >= 0 ? { ...this.candidates[index], ...normalized } : normalized
+      if (index >= 0) this.candidates.splice(index, 1, synchronized)
+      else this.candidates.unshift(synchronized)
       this.candidates = this.candidates.filter((item, itemIndex) =>
-        itemIndex === this.candidates.indexOf(merged) || item.candidate_id !== normalized.candidate_id
+        itemIndex === this.candidates.indexOf(synchronized) || item.candidate_id !== normalized.candidate_id
       )
       this._persist_candidates()
-      return merged
+      return synchronized
     },
 
     async _persist_candidate_to_server(localCandidate) {
@@ -208,7 +193,7 @@ export const useTaskStore = defineStore('task', {
       if (!result.success || envelope.code !== 0 || !serverCandidate) {
         throw new Error(envelope.message || result.error || '候选同步失败')
       }
-      return this._merge_server_candidate(serverCandidate, localCandidate.candidate_id)
+      return this._upsert_server_candidate(serverCandidate, localCandidate.candidate_id)
     },
 
     async refresh_candidates() {
@@ -219,7 +204,7 @@ export const useTaskStore = defineStore('task', {
         return false
       }
       const serverCandidates = envelope.data?.candidates || []
-      for (const candidate of serverCandidates) this._merge_server_candidate(candidate)
+      for (const candidate of serverCandidates) this._upsert_server_candidate(candidate)
       this.candidate_error = ''
       return true
     },
@@ -230,10 +215,11 @@ export const useTaskStore = defineStore('task', {
       const now = Date.now()
       const sourcePackage = metadata.package_name || metadata.source_package || ''
       const sourceAppName = metadata.app_name || metadata.source_app_name || (metadata.input_type === 'intent' ? '分享内容' : '手动输入')
-      const fingerprint = metadata.event_id || `${sourcePackage}|${normalizeCandidateText(rawText)}`
+      const requestId = responseData.request_id || metadata.request_id || metadata.event_id || apiService.generate_request_id()
+      const fingerprint = metadata.event_id || requestId
       const candidate = {
         candidate_id: responseData.candidate_id || metadata.candidate_id || `candidate_${now}_${Math.random().toString(36).slice(2, 8)}`,
-        request_id: responseData.request_id || metadata.request_id || metadata.event_id || apiService.generate_request_id(),
+        request_id: requestId,
         source_fingerprint: fingerprint,
         intent_type: responseData.intent_type || 'create',
         target_task_id: responseData.target_task_id || null,
@@ -258,37 +244,9 @@ export const useTaskStore = defineStore('task', {
         created_at: now,
         updated_at: now
       }
-      const existingIndex = this.candidates.findIndex(item => isSimilarCandidate(item, candidate))
+      const existingIndex = this.candidates.findIndex(item => hasSameCandidateEvent(item, candidate))
       if (existingIndex >= 0) {
-        const existing = this.candidates[existingIndex]
-        const sources = [...(existing.sources || [])]
-        if (!sources.some(item => item.package_name === sourcePackage && item.captured_at === (metadata.captured_at || now))) {
-          sources.push(candidate.sources[0])
-        }
-        this.candidates[existingIndex] = {
-          ...existing,
-          parsed: candidate.confidence > Number(existing.confidence || 0) ? candidate.parsed : existing.parsed,
-          confidence: Math.max(candidate.confidence, Number(existing.confidence || 0)),
-          is_conflict: existing.is_conflict || candidate.is_conflict,
-          conflict: candidate.conflict || existing.conflict,
-          suggestions: candidate.suggestions.length ? candidate.suggestions : existing.suggestions,
-          seen_count: Number(existing.seen_count || 1) + 1,
-          sources,
-          updated_at: now
-        }
-        this._persist_candidates()
         return this.candidates[existingIndex]
-      }
-      const terminalIndex = candidate.source_type === 'manual' ? -1 : this.candidates.findIndex(item => ['confirmed', 'ignored'].includes(item.status) && hasSameCandidateIdentity(item, candidate))
-      if (terminalIndex >= 0) {
-        const terminal = this.candidates[terminalIndex]
-        this.candidates[terminalIndex] = {
-          ...terminal,
-          seen_count: Number(terminal.seen_count || 1) + 1,
-          updated_at: now
-        }
-        this._persist_candidates()
-        return this.candidates[terminalIndex]
       }
       this.candidates.unshift(candidate)
       this._persist_candidates()
@@ -332,7 +290,7 @@ export const useTaskStore = defineStore('task', {
           this.candidate_error = result.data?.message || result.error || '忽略候选失败'
           return false
         }
-        this._merge_server_candidate(result.data.data, candidateId)
+        this._upsert_server_candidate(result.data.data, candidateId)
       }
       void notificationService.cancelCandidateSnooze(candidateId)
       if (this.active_task?.candidate_id === candidateId) this.clear_active_task()
@@ -400,7 +358,7 @@ export const useTaskStore = defineStore('task', {
           this.candidate_error = result.data?.message || result.error || '候选修改失败'
           return false
         }
-        this._merge_server_candidate(result.data.data, candidateId)
+        this._upsert_server_candidate(result.data.data, candidateId)
       }
       return true
     },
@@ -416,7 +374,7 @@ export const useTaskStore = defineStore('task', {
           return null
         }
         await notificationService.cancelCandidateSnooze(candidateId)
-        this._merge_server_candidate(result.data?.data?.candidate || { ...candidate, status: 'confirmed' }, candidateId)
+        this._upsert_server_candidate(result.data?.data?.candidate || { ...candidate, status: 'confirmed' }, candidateId)
         const changedTask = result.data?.data?.task || result.data?.data?.normalized || null
         if (candidate.intent_type === 'cancel') {
           const targetId = candidate.target_task_id || changedTask?.task_id
@@ -745,9 +703,7 @@ export const useTaskStore = defineStore('task', {
         this._system_notifications_initialized = true
         this.system_notification_error = ''
         await this.refresh_notification_sources()
-        if (this.system_notification_permission && this.system_notification_enabled) {
-          await this.drain_system_notification_queue()
-        }
+        await this.drain_system_notification_queue()
       } catch (error) {
         this.system_notification_error = error.message || '系统通知监听初始化失败'
         console.error('Initialize system notification listener failed:', error)
@@ -849,10 +805,11 @@ export const useTaskStore = defineStore('task', {
     },
 
     async drain_system_notification_queue() {
-      if (!this.system_notification_permission || !this.system_notification_enabled) return 0
       if (this.active_task || this.pending_task) return 0
       const notifications = await systemNotificationService.getPending()
       for (const event of notifications) {
+        const isSharedText = event?.input_type === 'intent'
+        if (!isSharedText && (!this.system_notification_permission || !this.system_notification_enabled)) continue
         if (Number(event?.snoozed_until || 0) > Date.now()) continue
         const createdCandidate = await this.handle_system_notification_event(event)
         if (createdCandidate || this.active_task || this.pending_task || this.system_notification_error) break
@@ -1029,7 +986,8 @@ export const useTaskStore = defineStore('task', {
 
       let candidate = this._upsert_local_candidate(response_data, raw_text, metadata)
       if (candidate) {
-        if (!candidate.server_synced && !['confirmed', 'ignored'].includes(candidate.status)) {
+        const shouldPersistCandidate = candidate.source_type !== 'manual'
+        if (shouldPersistCandidate && !candidate.server_synced && !['confirmed', 'ignored'].includes(candidate.status)) {
           try {
             candidate = await this._persist_candidate_to_server(candidate)
             this.candidate_error = ''

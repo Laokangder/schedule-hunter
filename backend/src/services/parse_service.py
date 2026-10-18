@@ -38,9 +38,12 @@ class ParseService:
 
     @staticmethod
     def _extract_title_and_location(source_text: str):
-        actions = "吃饭|睡觉|开会|聚餐|见面|看电影|跑步|运动|学习|上课|复习|工作|买东西|取快递|打电话"
+        actions = "吃饭|睡觉|开会|会议|团会|班会|例会|座谈会|研讨会|讲座|答辩|汇报|活动|聚餐|见面|看电影|跑步|运动|学习|上课|复习|工作|买东西|取快递|打电话"
         location = None
-        location_match = re.search(rf"(?:在|去)(?P<location>[^，,。.!！？]+?)(?P<action>{actions})", source_text)
+        location_match = re.search(
+            rf"(?:在|去)(?P<location>[^，,。.!！？]+?)(?:召开|参加|进行)?(?P<action>{actions})",
+            source_text,
+        )
         if location_match and location_match.group("location").strip():
             location = location_match.group("location").strip()
 
@@ -48,7 +51,7 @@ class ParseService:
         title = re.sub(r"[0-9零〇一二两三四五六七八九十]+\s*(?:分钟|小时)后", "", title)
         title = re.sub(r"(?:今天|明天|后天|大后天)", "", title)
         title = re.sub(r"\d{1,2}月\d{1,2}[日号]?", "", title)
-        title = re.sub(r"(?:上午|中午|下午|晚上|凌晨)?\s*(?:[0-9]{1,2}|十一|十二|十|[一二两三四五六七八九])(?:点|时|:)(?:半|[0-9]{1,2}分?)?", "", title)
+        title = re.sub(r"(?:上午|中午|下午|晚上|凌晨)?\s*(?:[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})(?:点|时|:)(?:半|[0-9零〇一二两三四五六七八九十]{1,3}分?)?", "", title)
         if location_match:
             title = location_match.group("action")
         else:
@@ -103,29 +106,30 @@ class ParseService:
         day_offset = 2 if "后天" in source_text else 1 if "明天" in source_text else 0
         target_date = (now + timedelta(days=day_offset)).date()
         month_day = re.search(r"(\d{1,2})月(\d{1,2})[日号]?", source_text)
+        has_explicit_date = any(value in source_text for value in ("今天", "明天", "后天")) or month_day is not None
         if month_day:
             year = now.year
             target_date = now.replace(year=year, month=int(month_day.group(1)), day=int(month_day.group(2))).date()
             if target_date < now.date():
                 target_date = target_date.replace(year=year + 1)
 
-        chinese_numbers = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
-                           "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
-                           "十一": 11, "十二": 12}
-        time_match = re.search(r"(上午|中午|下午|晚上|凌晨)?\s*([0-9]{1,2}|十一|十二|十|[一二两三四五六七八九])(?:点|时|:)(半|[0-9]{1,2}分?)?", source_text)
+        time_match = re.search(r"(?<![0-9])(上午|中午|下午|晚上|凌晨)?\s*([0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})(?:点|时|:)(半|[0-9零〇一二两三四五六七八九十]{1,3}分?)?(?![0-9])", source_text)
         if time_match and not relative_start:
             period, hour_text, minute_text = time_match.groups()
-            hour = int(hour_text) if hour_text.isdigit() else chinese_numbers[hour_text]
-            minute = 30 if minute_text == "半" else int((minute_text or "0").rstrip("分"))
+            hour = self._parse_chinese_number(hour_text)
+            minute = 30 if minute_text == "半" else self._parse_chinese_number((minute_text or "0").rstrip("分"))
             if period in ("下午", "晚上") and hour < 12:
                 hour += 12
             elif period == "中午" and hour < 11:
                 hour += 12
             elif period == "凌晨" and hour == 12:
                 hour = 0
-            default_start = self.timezone.localize(datetime.combine(target_date, datetime.min.time()).replace(hour=hour, minute=minute))
-            default_end = default_start + timedelta(minutes=settings.DEFAULT_DURATION_MINUTES)
-            parsed_time = True
+            if 0 <= hour <= 23 and 0 <= minute <= 59:
+                default_start = self.timezone.localize(datetime.combine(target_date, datetime.min.time()).replace(hour=hour, minute=minute))
+                if not has_explicit_date and default_start <= now:
+                    default_start += timedelta(days=1)
+                default_end = default_start + timedelta(minutes=settings.DEFAULT_DURATION_MINUTES)
+                parsed_time = True
 
         title, location = self._extract_title_and_location(source_text)
         return {
