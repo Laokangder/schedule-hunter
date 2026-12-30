@@ -7,6 +7,8 @@
 [![Vue](https://img.shields.io/badge/Vue-3.4-4FC08D?style=flat-square&logo=vue.js)](https://vuejs.org/)
 [![Capacitor](https://img.shields.io/badge/Capacitor-8.3-5364FA?style=flat-square)](https://capacitorjs.com/)
 
+> 🎬 **演示视频**：[ScheduleHunter_Demo_Emotional_Under5min.mp4 (GitHub Releases)](https://github.com/Laokangder/schedule-hunter/releases/download/demo-v1/ScheduleHunter_Demo_Emotional_Under5min.mp4)
+
 ---
 
 ## 目录
